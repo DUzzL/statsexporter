@@ -1,31 +1,47 @@
 # Stats Exporter
 
 A server-side Fabric mod for Minecraft 26.2 that exposes player scoreboard
-statistics over a lightweight HTTP endpoint, so the xaprosmp.xyz website can
-render a Statistics tab.
+statistics over a lightweight HTTP endpoint, so a website can render a
+statistics page.
 
 The mod reads the scoreboard **live from the running server** via
 `MinecraftServer#getScoreboard()` — it does **not** parse `scoreboard.dat` as
 NBT, because it runs server-side and has direct in-memory access.
 
-## Tracked objectives
+## Features
 
-| Objective name      | Meaning                          |
-|---------------------|----------------------------------|
-| `bac_advancements`  | Number of advancements earned    |
-| `hc_playTimeShow`   | Play time (raw unit: minutes, see Assumptions) |
+- Exposes any scoreboard objectives you choose (configurable).
+- Optionally hides banned players from the response.
+- CORS-restricted to your website's origin.
+- Cached snapshot — recomputed every 5–15 minutes, served cheaply per request.
+- Simple rate limiting (30 requests/second).
+- No dependencies beyond Fabric API.
+
+---
+
+## Installation
+
+1. Download the latest release `.jar` (or build from source — see below).
+2. Drop the jar into your server's `mods/` folder.
+3. Start (or restart) the server. The mod creates a default config file at
+   `config/statsexporter.json`.
+4. Edit the config (see below) and restart the server.
+
+---
 
 ## Configuration
 
-A JSON config file is created automatically at
-`<server>/config/statsexporter.json` on first launch. Edit it and restart the
-server to apply changes.
+The config file is created automatically at
+`<server>/config/statsexporter.json` on first launch. It is plain JSON (no
+comments — see this README for documentation of each field).
 
-| Key                    | Type    | Default                  | Notes                                              |
-|------------------------|---------|--------------------------|----------------------------------------------------|
-| `port`                 | int     | `8790`                   | Port the HTTP server listens on.                   |
-| `cacheIntervalMinutes` | int     | `10`                     | How often the stats snapshot is recomputed. Clamped to **5–15**. |
-| `allowedOrigin`        | string  | `https://xaprosmp.xyz`   | Origin allowed via CORS (`Access-Control-Allow-Origin`). |
+| Key                    | Type    | Default      | Notes                                              |
+|------------------------|---------|--------------|----------------------------------------------------|
+| `port`                 | int/string | `"your_port"` | Port the HTTP server listens on. Replace with a real port number (e.g. `8790`). |
+| `cacheIntervalMinutes` | int     | `10`         | How often the stats snapshot is recomputed. Clamped to **5–15**. |
+| `allowedOrigin`        | string  | `*`          | Origin allowed via CORS (`Access-Control-Allow-Origin`). Set to your website's origin, e.g. `https://example.com`. `*` allows any origin (not recommended for production). |
+| `objectives`           | array   | `[]`         | List of scoreboard objective names to expose. Each becomes a field in the JSON response. |
+| `hideBannedPlayers`    | bool    | `false`      | If `true`, banned players are excluded from the JSON response. |
 
 Example:
 
@@ -33,9 +49,24 @@ Example:
 {
   "port": 8790,
   "cacheIntervalMinutes": 10,
-  "allowedOrigin": "https://xaprosmp.xyz"
+  "allowedOrigin": "https://example.com",
+  "objectives": ["bac_advancements", "hc_playTimeShow", "deathCount"],
+  "hideBannedPlayers": true
 }
 ```
+
+### Finding your scoreboard objective names
+
+To see which objectives exist on your server, run in the server console:
+
+```
+/scoreboard objectives list
+```
+
+This prints lines like `[bac_advancements]` — use the name in brackets as an
+entry in the `objectives` array.
+
+---
 
 ## HTTP API
 
@@ -62,9 +93,8 @@ Returns the cached stats snapshot as JSON. The snapshot is recomputed every
 - `lastUpdated` — ISO-8601 UTC timestamp of the last cache refresh.
 - `players` — array of player objects. **Empty array** when the scoreboard
   has no data yet (the endpoint never errors for missing data).
-- `bac_advancements` — integer score for the `bac_advancements` objective.
-- `hc_playTimeShow` — integer score for the `hc_playTimeShow` objective
-  (raw unit assumed to be minutes — see Assumptions).
+- Each player object contains a `name` field plus one field per configured
+  objective (the objective name as key, the score as integer value).
 
 CORS headers are sent on every response:
 
@@ -77,36 +107,175 @@ Access-Control-Max-Age: 600
 
 `OPTIONS` requests are answered with `204 No Content` for CORS preflight.
 
-## Deployment notes
+---
 
-1. **Open the port.** The chosen `port` must be opened as an **additional
-   allocation** in the Pterodactyl/Folium hosting panel — it is separate from
-   the Minecraft game port.
-2. **Front it with HTTPS.** The website is served over HTTPS, so a plain HTTP
-   endpoint will trigger mixed-content blocking in browsers. Put a reverse
-   proxy (Caddy or Nginx with Let's Encrypt) or a Cloudflare Tunnel in front
-   of the mod's local port, and expose it as an HTTPS subdomain such as
-   `api.xaprosmp.xyz` (kept distinct from the `/stats` website page to avoid
-   naming confusion), forwarding to the mod's local port.
-3. **Set `allowedOrigin`** to the exact origin the website is served from
-   (e.g. `https://xaprosmp.xyz`), so the browser allows the cross-origin
-   fetch.
+## Deployment: exposing the endpoint over HTTPS
+
+The mod's HTTP server runs on plain HTTP. Since most websites are served over
+HTTPS, browsers will block a plain-HTTP fetch (mixed content). You need to put
+HTTPS in front of the mod's port and expose it as a public HTTPS URL.
+
+This section walks through the recommended setup using **Cloudflare**, which
+requires no root access and no certificate management.
+
+### Step 1: Open the port on your hosting panel
+
+The mod's `port` must be opened as an **additional allocation** in your
+hosting panel (Pterodactyl, Folium, etc.) — it is separate from the
+Minecraft game port.
+
+1. In your hosting panel, go to **Settings → Allocations** (or **Network**).
+2. Add a new allocation for the port you set in the config (e.g. `8790`).
+3. Note the **public address** of your server node (e.g. `your-node.example.com`
+   or the IP address shown in the panel).
+
+Verify the endpoint is reachable from your own machine:
+
+```bash
+curl -i http://<your-server-address>:<port>/api/stats
+```
+
+You should get `200` with JSON. If this times out, the port allocation is not
+public — check your panel settings or ask your host's support.
+
+### Step 2: Create a Cloudflare Worker (reverse proxy)
+
+A Cloudflare Worker sits on Cloudflare's edge, terminates HTTPS for you, and
+forwards requests to your server's HTTP port. It's free and requires no server
+access.
+
+1. Go to the [Cloudflare dashboard](https://dash.cloudflare.com/) →
+   **Workers & Pages** → **Create** → **Create Worker**.
+2. Name it (e.g. `stats-proxy`) → click **Deploy**.
+3. Click **Edit code**.
+4. Replace all the code with the following, substituting your server address
+   and port:
+
+```js
+export default {
+  async fetch(request) {
+    // Forward to the mod's HTTP endpoint on your server.
+    const upstream = "http://<your-server-address>:<port>/api/stats";
+
+    // Handle CORS preflight.
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: corsHeaders(),
+      });
+    }
+
+    if (request.method !== "GET") {
+      return new Response("Method Not Allowed", { status: 405 });
+    }
+
+    try {
+      const r = await fetch(upstream, { cache: "no-store" });
+      const body = await r.text();
+      return new Response(body, {
+        status: r.status,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          ...corsHeaders(),
+        },
+      });
+    } catch (e) {
+      return new Response(JSON.stringify({ error: "upstream unreachable" }), {
+        status: 502,
+        headers: { "Content-Type": "application/json", ...corsHeaders() },
+      });
+    }
+  },
+};
+
+function corsHeaders() {
+  return {
+    "Access-Control-Allow-Origin": "https://your-website.com",
+    "Access-Control-Allow-Methods": "GET, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type",
+    "Access-Control-Max-Age": "600",
+  };
+}
+```
+
+5. Replace `<your-server-address>:<port>` with your server's public address
+   and the mod's port (e.g. `http://your-node.example.com:8790/api/stats`).
+6. Replace `https://your-website.com` in `corsHeaders()` with your website's
+   origin (the same value as `allowedOrigin` in the mod config).
+7. Click **Save and deploy**.
+
+Test the Worker URL (looks like `stats-proxy.<your-subdomain>.workers.dev`):
+
+```bash
+curl -i https://stats-proxy.<your-subdomain>.workers.dev/api/stats
+```
+
+You should get `200` with JSON.
+
+> **Note:** Cloudflare Workers cannot fetch bare IP addresses on non-standard
+> ports. Use a hostname (e.g. `your-node.example.com`) instead of a raw IP.
+> You can find the hostname by reverse-DNS-looking-up your server's IP, or by
+> checking your hosting panel.
+
+### Step 3: Bind a custom domain (optional but recommended)
+
+Instead of the long `*.workers.dev` URL, you can use a clean subdomain like
+`api.your-domain.com`.
+
+1. In Cloudflare, go to your domain → **DNS** → **Records** → **Add record**:
+   - **Type:** `AAAA`
+   - **Name:** `api` (or whatever subdomain you want)
+   - **IPv6 address:** `100::` (Cloudflare's dummy address for Workers)
+   - **Proxy status:** Proxied (orange cloud)
+2. Go to **Workers & Pages** → your worker → **Settings** → **Triggers** →
+   **Add Custom Domain** (or **Routes** → **Add route**):
+   - Route: `api.your-domain.com/*` → Zone: `your-domain.com`
+3. Wait 1–2 minutes for the SSL certificate to be issued.
+
+Test:
+
+```bash
+curl -i https://api.your-domain.com/api/stats
+```
+
+### Step 4: Point your website at the endpoint
+
+In your website's JavaScript, fetch the endpoint:
+
+```js
+const STATS_ENDPOINT = 'https://api.your-domain.com/api/stats';
+```
+
+Make sure the `allowedOrigin` in the mod config and the
+`Access-Control-Allow-Origin` in the Worker both match your website's origin
+exactly (e.g. `https://your-website.com` — no trailing slash, no path).
+
+---
+
+## Building from source
+
+Requirements: Java 25, Gradle (the wrapper is included).
+
+```bash
+./gradlew build
+```
+
+The built jar is at `build/libs/statsexporter-<version>.jar`.
+
+---
 
 ## Assumptions
 
-- **Play time unit.** The raw `hc_playTimeShow` value is assumed to be in
-  **minutes**. The website converts it to a human-readable hours/minutes
-  string. If at runtime the objective turns out to store a different unit
-  (e.g. ticks or seconds), only the website's formatting divisor needs to
-  change — the JSON contract stays the same.
-- **Objective names.** The objective names `bac_advancements` and
-  `hc_playTimeShow` are assumed to match the vanilla scoreboard criteria
-  registered on the server. If they differ at runtime, update the constants
-  `OBJ_ADVANCEMENTS` / `OBJ_PLAY_TIME` in `ScoreboardReader.java`.
+- **Objective names.** The objective names in the `objectives` config array
+  must match the vanilla scoreboard criteria registered on the server. Use
+  `/scoreboard objectives list` to find them.
 - **Player identity.** The scoreholder's scoreboard name is used as the player
   name. For offline-mode servers this is the username; for online-mode servers
   it is also the username (the scoreboard keys on player names, not UUIDs).
+- **Play time unit.** The raw value of a play-time objective depends on how
+  the objective is configured on your server. The mod passes the raw integer
+  through unchanged — your website is responsible for formatting it.
 
 ## License
 
-This template is available under the CC0 license. Feel free to learn from it and incorporate it in your own projects.
+CC0.
